@@ -311,20 +311,55 @@ static void restore_fpu( const CONTEXT *context, ucontext_t *sigcontext )
 #endif
 }
 
+#ifdef __APPLE__
+/* Flags init_handler() leaves in the low bits of uc_link. */
+#define UC_LINK_X18_ABI     0x1  /* the custom x18 ABI was on */
+#define UC_LINK_HOST_STACK  0x2  /* host code on a stack that is not one of ours */
+#define UC_LINK_FLAGS       (UC_LINK_X18_ABI | UC_LINK_HOST_STACK)
+#endif
+
+/***********************************************************************
+ *           is_inside_host_code
+ *
+ * Check whether a signal interrupted host code inside a syscall or unix call.
+ * The stack pointer alone does not tell on macOS: dyld runs dlopen() on a
+ * protected stack of its own.
+ */
+static inline BOOL is_inside_host_code( struct thread_data *data, const ucontext_t *sigcontext )
+{
+#ifdef __APPLE__
+    if ((uintptr_t)sigcontext->uc_link & UC_LINK_HOST_STACK) return TRUE;
+#endif
+    return is_inside_syscall( data, SP_sig(sigcontext) );
+}
+
+
 /***********************************************************************
  *           init_handler
  */
 static inline struct thread_data *init_handler( ucontext_t *sigcontext )
 {
 #ifdef __APPLE__
+    struct thread_data *data = get_thread_data();
+
     /* If enabled, disable the custom x18 ABI and set the low bit of uc_link for later reference. */
     if (os_custom_x18_abi_enabled())
     {
         os_set_custom_x18_abi_enabled( false );
-        sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link | 0x1);
+        sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link | UC_LINK_X18_ABI);
     }
-#endif
+    /* The dispatchers turn the x18 ABI on before they switch to a user stack
+     * and off after they left it, so PE code never runs with it off. */
+    else if (data && data->teb && get_syscall_frame( data ) &&
+             !is_inside_syscall( data, SP_sig(sigcontext) ) &&
+             !is_inside_signal_stack( data, (void *)SP_sig(sigcontext) ))
+    {
+        sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link | UC_LINK_HOST_STACK);
+    }
+    return data;
+#else
     return get_thread_data();
+#endif
 }
 
 
@@ -336,17 +371,17 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
 #ifdef __APPLE__
     /* a thread without thread data, such as the main thread on macOS, never runs PE code */
     if (data && !is_inside_signal_stack( data, (void *)SP_sig(sigcontext )) &&
-        !is_inside_syscall( data, SP_sig(sigcontext )))
+        !is_inside_host_code( data, sigcontext ))
     {
         os_set_custom_x18_abi_enabled( true );
     }
     else
     {
         /* Could be returning to PE or not: restore the x18 ABI state from when the signal was raised. */
-        if ((uintptr_t)sigcontext->uc_link & 0x1)
+        if ((uintptr_t)sigcontext->uc_link & UC_LINK_X18_ABI)
             os_set_custom_x18_abi_enabled( true );
     }
-    sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link & ~0x1);
+    sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link & ~UC_LINK_FLAGS);
 #endif
 }
 
@@ -362,7 +397,7 @@ static inline void leave_handler_to_pe( ucontext_t *sigcontext )
 {
 #ifdef __APPLE__
     os_set_custom_x18_abi_enabled( true );
-    sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link & ~0x1);
+    sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link & ~UC_LINK_FLAGS);
 #endif
 }
 
@@ -397,6 +432,10 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
 {
     DWORD i;
 
+#ifdef __APPLE__
+    /* the context replaces the interrupted code */
+    sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link & ~UC_LINK_HOST_STACK);
+#endif
     if (is_emulated_code( context->Pc ))
     {
         CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
@@ -1212,7 +1251,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
     struct syscall_frame *frame;
     DWORD i;
 
-    if (!is_inside_syscall( data, SP_sig(context) )) return FALSE;
+    if (!is_inside_host_code( data, context )) return FALSE;
 
     TRACE( "code=%x flags=%x addr=%p pc=%p\n",
            rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, (void *)PC_sig(context) );
@@ -1598,7 +1637,7 @@ static BOOL is_inside_unix_call( struct thread_data *data, const ucontext_t *sig
     ULONG_PTR pc = PC_sig(sigcontext);
     struct syscall_frame *frame;
 
-    if (!data->teb || data->msync_wait || !is_inside_syscall( data, SP_sig(sigcontext) )) return FALSE;
+    if (!data->teb || data->msync_wait || !is_inside_host_code( data, sigcontext )) return FALSE;
     if ((ULONG_PTR)__wine_syscall_dispatcher <= pc && pc < __wine_syscall_dispatcher_user_stack) return FALSE;
     if ((ULONG_PTR)__wine_unix_call_dispatcher <= pc && pc < __wine_unix_call_dispatcher_user_stack) return FALSE;
     frame = get_syscall_frame( data );
@@ -1662,7 +1701,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         leave_handler( data, sigcontext );
         return;
     }
-    if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
+    if (is_inside_host_code( data, sigcontext )) abort_thread(0);
     user_mode_abort_thread( 0, get_syscall_frame( data ));
 }
 
@@ -1759,7 +1798,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             arm64_thread_data( data )->suspend_pending = TRUE;
         }
     }
-    else if (is_inside_syscall( data, SP_sig(sigcontext) ))
+    else if (is_inside_host_code( data, sigcontext ))
     {
         BOOL unix_call = is_inside_unix_call( data, sigcontext );
         int saved_errno = errno;
